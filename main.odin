@@ -1,5 +1,7 @@
 package main
 
+import "core:math"
+import "core:mem"
 import "core:time"
 import "core:slice"
 import "core:log"
@@ -11,8 +13,12 @@ FILE_PATH :: "data/tinyshakespeare.txt"
 BATCH_SIZE :: 4
 BLOCK_SIZE :: 8
 
+stoi: map[rune]int
+itos: map[int]rune
+
 get_vocabulary :: proc(s: string) -> []rune {
     seen := make(map[rune]bool)
+    defer delete(seen)
     result: [dynamic]rune
 
     for r in s {
@@ -24,23 +30,30 @@ get_vocabulary :: proc(s: string) -> []rune {
 
     slice.sort(result[:])
 
+    for r, i in result {
+        stoi[r] = i
+        itos[i] = r
+    }
+
     return result[:]
 }
 
 encode :: proc(s: string) -> []int {
-    result: [dynamic]int
+    result := make([]int, len(s))
+    i := 0
     for r in s {
-        append(&result, int(r))
+        result[i] = stoi[r]
+        i += 1
     }
     return result[:]
 }
 
 decode :: proc(l: []int) -> string {
-    result: [dynamic]u8
-    for i in l {
-        append(&result, u8(i))
+    result := make([]u8, len(l))
+    for i, idx in l {
+        result[idx] = u8(itos[i])
     }
-    return string(result[:])
+    return string(result)
 }
 
 get_batch :: proc(data: []int) -> ([][]int, [][]int) {
@@ -54,6 +67,141 @@ get_batch :: proc(data: []int) -> ([][]int, [][]int) {
     }
 
     return x_batch, y_batch
+}
+
+BigramLanguageModel :: struct {
+    vocab_size: int,
+    embedding_table: []f32,
+}
+
+init_bigram_language_model :: proc(vocab_size: int, allocator := context.allocator) -> BigramLanguageModel {
+    model: BigramLanguageModel
+    model.vocab_size = vocab_size
+
+    model.embedding_table = make([]f32, vocab_size * vocab_size, allocator)
+
+    for i in 0..< len(model.embedding_table) {
+        model.embedding_table[i] = rand.float32_range(-0.01, 0.01)
+    }
+
+    return model
+}
+
+forward :: proc(
+    model: BigramLanguageModel,
+    idx: [][]int,
+    targets: [][]int = nil,
+    allocator := context.allocator
+) -> (logits: []f32, loss: f32) {
+    B := len(idx)           // Batch
+    T := len(idx[0])        // Time
+    C := model.vocab_size   // Channels
+
+    logits = make([]f32, B * T * C, allocator)
+
+    for b in 0..< B {
+        for t in 0..< T {
+            token_id := idx[b][t]
+            
+            table_row_start := token_id * C
+            dest_offset := (b * T + t) * C
+
+            mem.copy(&logits[dest_offset], &model.embedding_table[table_row_start], size_of(f32) * C)
+        }
+    }
+
+    if targets != nil {
+        total_loss: f32 = 0.0
+
+        for i in 0..< (B * T) {
+            b := i / T
+            t := i % T
+
+            row_offset := i * C
+            row := logits[row_offset : row_offset + C]
+            target_id := targets[b][t]
+
+            max_logit := row[0]
+            for val in row {
+                max_logit = math.max(max_logit, val)
+            }
+
+            sum_exp: f32 = 0.0
+            for val in row {
+                sum_exp += math.exp(val - max_logit)
+            }
+
+            // Cross-entropy loss
+            log_prob := row[target_id] - max_logit - math.ln(sum_exp)
+            total_loss -= log_prob
+        }
+
+        loss = total_loss / f32(B * T)
+    }
+
+    return logits, loss
+}
+
+sample_multinomial :: proc(probs: []f32) -> int {
+    r := rand.float32()
+    cumulative: f32 = 0.0
+    for p, i in probs {
+        cumulative += p
+        if r < cumulative {
+            return i
+        }
+    }
+    return len(probs) - 1
+}
+
+generate :: proc(
+    model: BigramLanguageModel,
+    idx: [][]int,
+    max_new_tokens: int,
+    allocator := context.allocator
+) -> [][]int {
+    B := len(idx)
+    T := len(idx[0])
+
+    result := make([][]int, B, allocator)
+    for b in 0..< B {
+        result[b] = make([]int, T + max_new_tokens, allocator)
+        copy(result[b][:T], idx[b])
+    }
+
+    for i in 0..< max_new_tokens {
+        current_t := T + i
+
+        logits, _ := forward(model, result, allocator = context.temp_allocator)
+
+        for b in 0..< B {
+            last_step_offset := (b * current_t + (current_t - 1)) * model.vocab_size
+            row := logits[last_step_offset : last_step_offset + model.vocab_size]
+
+            probs := make([]f32, model.vocab_size, context.temp_allocator)
+
+            max_l := row[0]
+            for val in row {
+                max_l = math.max(max_l, val)
+            }
+
+            sum_exp: f32 = 0.0
+            for j in 0..< model.vocab_size {
+                probs[j] = math.exp(row[j] - max_l)
+                sum_exp += probs[j]
+            }
+
+            for j in 0..< model.vocab_size {
+                probs[j] /= sum_exp
+            }
+
+            next_token := sample_multinomial(probs)
+
+            result[b][current_t] = next_token
+        }
+    }
+
+    return result
 }
 
 main :: proc() {
@@ -102,4 +250,11 @@ main :: proc() {
     //         log.infof("When input is %v, the target is %v", context_batch, target)
     //     }
     // }
+
+    model := init_bigram_language_model(len(chars))
+    logits, loss := forward(model, x_batch, y_batch)
+    log.infof("Logits shape: [%v][%v][%v]", BATCH_SIZE, BLOCK_SIZE, model.vocab_size)
+    log.infof("Loss: %v", loss)
+
+    log.infof(decode(generate(model, idx = [][]int{{0}}, max_new_tokens = 100)[0]))
 }
