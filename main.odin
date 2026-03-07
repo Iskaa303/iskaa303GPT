@@ -10,7 +10,7 @@ import "core:math/rand"
 
 FILE_PATH :: "data/tinyshakespeare.txt"
 
-BATCH_SIZE :: 4
+BATCH_SIZE :: 32
 BLOCK_SIZE :: 8
 
 stoi: map[rune]int
@@ -72,6 +72,9 @@ get_batch :: proc(data: []int) -> ([][]int, [][]int) {
 BigramLanguageModel :: struct {
     vocab_size: int,
     embedding_table: []f32,
+    gradients: []f32,
+    mean: []f32,
+    variance: []f32,
 }
 
 init_bigram_language_model :: proc(vocab_size: int, allocator := context.allocator) -> BigramLanguageModel {
@@ -79,6 +82,10 @@ init_bigram_language_model :: proc(vocab_size: int, allocator := context.allocat
     model.vocab_size = vocab_size
 
     model.embedding_table = make([]f32, vocab_size * vocab_size, allocator)
+
+    model.gradients = make([]f32, vocab_size * vocab_size, allocator)
+    model.mean = make([]f32, vocab_size * vocab_size, allocator)
+    model.variance = make([]f32, vocab_size * vocab_size, allocator)
 
     for i in 0..< len(model.embedding_table) {
         model.embedding_table[i] = rand.float32_range(-0.01, 0.01)
@@ -184,7 +191,6 @@ generate :: proc(
             for val in row {
                 max_l = math.max(max_l, val)
             }
-
             sum_exp: f32 = 0.0
             for j in 0..< model.vocab_size {
                 probs[j] = math.exp(row[j] - max_l)
@@ -202,6 +208,38 @@ generate :: proc(
     }
 
     return result
+}
+
+adamw_step :: proc(
+    model: ^BigramLanguageModel,
+    step: int,
+    learning_rate: f32,
+    beta1: f32 = 0.9,
+    beta2: f32 = 0.999,
+    epsilon: f32 = 1e-8,
+    weight_decay: f32 = 0.01,
+) {
+    t := f32(step + 1)
+
+    for i in 0..< len(model.embedding_table) {
+        g := model.gradients[i]
+
+        // Update biased first moment estimate
+        model.mean[i] = beta1 * model.mean[i] + (1.0 - beta1) * g
+
+        // Update biased second moment estimate
+        model.variance[i] = beta2 * model.variance[i] + (1.0 - beta2) * (g * g)
+
+        // Compute bias-corrected first moment estimate
+        m_hat := model.mean[i] / (1.0 - math.pow(beta1, t))
+
+        // Compute bias-corrected second moment estimate
+        v_hat := model.variance[i] / (1.0 - math.pow(beta2, t))
+
+        // Update parameters with weight decay
+        model.embedding_table[i] -= 
+            learning_rate * (m_hat / (math.sqrt(v_hat) + epsilon) + weight_decay * model.embedding_table[i])
+    }
 }
 
 main :: proc() {
@@ -252,9 +290,66 @@ main :: proc() {
     // }
 
     model := init_bigram_language_model(len(chars))
-    logits, loss := forward(model, x_batch, y_batch)
-    log.infof("Logits shape: [%v][%v][%v]", BATCH_SIZE, BLOCK_SIZE, model.vocab_size)
-    log.infof("Loss: %v", loss)
+    // logits, loss := forward(model, x_batch, y_batch)
+    // log.infof("Logits shape: [%v][%v][%v]", BATCH_SIZE, BLOCK_SIZE, model.vocab_size)
+    // log.infof("Loss: %v", loss)
 
-    log.infof(decode(generate(model, idx = [][]int{{0}}, max_new_tokens = 100)[0]))
+    // log.infof(decode(generate(model, idx = [][]int{{0}}, max_new_tokens = 100)[0]))
+
+    // Training loop
+    learning_rate: f32 = 1e-3
+    max_steps := 10000
+
+    for step in 0..= max_steps {
+        x_batch, y_batch = get_batch(train_data)
+
+        logits, loss := forward(model, x_batch, y_batch, context.temp_allocator)
+
+        slice.fill(model.gradients, 0.0)
+
+        // Backward pass
+        B, T, C := BATCH_SIZE, BLOCK_SIZE, model.vocab_size
+        for i in 0..< (B * T) {
+            b := i / T
+            t := i % T
+
+            input_id := x_batch[b][t]
+            target_id := y_batch[b][t]
+
+            row_offset := i * C
+            row := logits[row_offset : row_offset + C]
+
+            // Softmax
+            max_l := row[0]
+            for val in row {
+                max_l = math.max(max_l, val)
+            }
+            sum_exp: f32 = 0.0
+            for val in row {
+                sum_exp += math.exp(val - max_l)
+            }
+
+            for j in 0..< C {
+                prob := math.exp(row[j] - max_l) / sum_exp
+                grad := prob
+
+                if j == target_id {
+                    grad -= 1.0
+                }
+
+                // Average gradient over the batch and time
+                model.gradients[input_id * C + j] += grad / f32(B * T)
+            }
+        }
+
+        adamw_step(&model, step, learning_rate)
+
+        if step == 0 || step == max_steps {
+            log.infof("Step %v, Loss: %v", step, loss)
+        }
+
+        free_all(context.temp_allocator)
+    }
+
+    log.infof(decode(generate(model, idx = [][]int{{0}}, max_new_tokens = 300)[0]))
 }
