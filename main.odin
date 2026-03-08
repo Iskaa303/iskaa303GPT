@@ -13,6 +13,11 @@ FILE_PATH :: "data/tinyshakespeare.txt"
 BATCH_SIZE :: 32
 BLOCK_SIZE :: 8
 
+MAX_ITERS :: 3000
+EVAL_INTERVAL :: 300
+LEARNING_RATE :: 1e-2
+EVAL_ITERS :: 200
+
 stoi: map[rune]int
 itos: map[int]rune
 
@@ -242,6 +247,19 @@ adamw_step :: proc(
     }
 }
 
+estimate_loss :: proc(model: ^BigramLanguageModel, data: []int) -> f32 {
+    total_loss: f32 = 0.0
+
+    for _ in 0..< EVAL_ITERS {
+        x_batch, y_batch := get_batch(data)
+        _, loss := forward(model^, x_batch, y_batch, context.temp_allocator)
+        total_loss += loss
+        free_all(context.temp_allocator)
+    }
+
+    return total_loss / f32(EVAL_ITERS)
+}
+
 main :: proc() {
     context.logger = log.create_console_logger()
     defer log.destroy_console_logger(context.logger)
@@ -297,10 +315,17 @@ main :: proc() {
     // log.infof(decode(generate(model, idx = [][]int{{0}}, max_new_tokens = 100)[0]))
 
     // Training loop
-    learning_rate: f32 = 1e-3
-    max_steps := 10000
+    for iter in 0..= MAX_ITERS {
+        if iter % EVAL_INTERVAL == 0 {
+            // Evaluate loss on train and validation sets
+            train_loss := estimate_loss(&model, train_data)
+            val_loss := estimate_loss(&model, val_data)
 
-    for step in 0..= max_steps {
+            log.infof("Iter %v: Train Loss = %v, Val Loss = %v", iter, train_loss, val_loss)
+
+            free_all(context.temp_allocator)
+        }
+
         x_batch, y_batch = get_batch(train_data)
 
         logits, loss := forward(model, x_batch, y_batch, context.temp_allocator)
@@ -342,11 +367,7 @@ main :: proc() {
             }
         }
 
-        adamw_step(&model, step, learning_rate)
-
-        if step == 0 || step == max_steps {
-            log.infof("Step %v, Loss: %v", step, loss)
-        }
+        adamw_step(&model, iter, LEARNING_RATE)
 
         free_all(context.temp_allocator)
     }
